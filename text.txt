@@ -1,0 +1,10 @@
+hko-cooling-monitor/
+├── .github/workflows/
+│ ├── hourly_collect.yml # 每小時抓取 HKO 各區數據 + 計算冷量 + 更新網頁資料
+│ └── monthly_report.yml # 每月1日生成 Excel（含10年同月每日平均對比）並寄出 Email
+├── scripts/
+│ ├── collect_hourly.py # 抓取 HKO 全港各區氣象站、計算分區冷量、寫入 SQLite 與 JSON
+│ └── monthly_excel_mail.py # 彙整當月每日數據、抓取 HKO 過去十年歷史 CSV 算平均、寄出 Excel
+├── docs/
+│ └── index.html # GitHub Pages 網頁儀表板（顯示各區天氣與分區冷量）
+└── requirements.txt # Python 套件清單 (requests, pandas, openpyxl)
