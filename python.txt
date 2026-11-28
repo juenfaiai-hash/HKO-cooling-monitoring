@@ -1,0 +1,173 @@
+import json
+import math
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+import requests
+
+HKT = timezone(timedelta(hours=8))
+HKO_URL = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php"
+DB_PATH = Path("data/weather_cooling.db")
+WEB_DATA_PATH = Path("docs/data.json")
+
+@dataclass
+class ZoneConfig:
+zone_id: str
+name: str
+area_m2: float
+window_area_m2: float
+shgc: float
+u_wall: float
+wall_area_m2: float
+u_glass: float
+outdoor_air_m3_h: float
+indoor_temp_c: float = 24.0
+indoor_rh: float = 0.55
+lighting_w_m2: float = 10.0
+equip_w_m2: float = 15.0
+occupants: int = 10
+
+可依實際建築物各分區修改參數
+ZONES = [
+ZoneConfig("Z01", "North Office", 300, 45, 0.35, 0.8, 60, 2.2, 450, occupants=25),
+ZoneConfig("Z02", "West Meeting & Lounge", 150, 35, 0.40, 0.8, 40, 2.2, 300, occupants=15),
+ZoneConfig("Z03", "South Open Area", 250, 50, 0.32, 0.8, 55, 2.2, 400, occupants=20),
+]
+TARGET_STATIONS = ["九龍城", "觀塘", "京士柏", "香港天文台"]
+
+def humidity_ratio(temp_c: float, rh: float, pressure_pa: float = 101325.0) -> float:
+p_ws = 610.78 * math.exp((17.27 * temp_c) / (temp_c + 237.3))
+p_w = min(rh * p_ws, 0.95 * pressure_pa)
+return 0.62198 * p_w / (pressure_pa - p_w)
+
+def estimate_solar_w_m2(hour_hkt: int) -> float:
+"""若無即時輻射 API 時的簡易日照曲線估算 (W/m2)，日間 07:00~18:00 呈正弦分布"""
+if 7 <= hour_hkt <= 18:
+return round(650.0 * math.sin(math.pi * (hour_hkt - 6) / 13.0), 1)
+return 0.0
+
+def calc_zone_load(zone: ZoneConfig, out_temp_c: float, out_rh: float, solar_w_m2: float) -> dict:
+dt = max(0.0, out_temp_c - zone.indoor_temp_c)
+q_cond = (zone.wall_area_m2 * zone.u_wall + zone.window_area_m2 * zone.u_glass) * dt
+q_solar = zone.window_area_m2 * solar_w_m2 * zone.shgc
+q_int_sens = zone.occupants * 75.0 + zone.area_m2 * (zone.lighting_w_m2 + zone.equip_w_m2)
+q_int_lat = zone.occupants * 55.0
+
+m_dot = (zone.outdoor_air_m3_h * 1.2) / 3600.0
+dw = max(0.0, humidity_ratio(out_temp_c, out_rh) - humidity_ratio(zone.indoor_temp_c, zone.indoor_rh))
+q_vent_sens = m_dot * 1005.0 * dt
+q_vent_lat = m_dot * 2501000.0 * dw
+
+sens_kw = (q_cond + q_solar + q_int_sens + q_vent_sens) / 1000.0
+lat_kw = (q_int_lat + q_vent_lat) / 1000.0
+return {
+"sensible_kw": round(sens_kw, 3),
+"latent_kw": round(lat_kw, 3),
+"total_kw": round(sens_kw + lat_kw, 3),
+}
+
+def init_db(conn: sqlite3.Connection) -> None:
+conn.execute("""
+CREATE TABLE IF NOT EXISTS regional_weather (
+recorded_at TEXT NOT NULL,
+station TEXT NOT NULL,
+temp_c REAL,
+rh_pct REAL,
+PRIMARY KEY (recorded_at, station)
+)
+""")
+conn.execute("""
+CREATE TABLE IF NOT EXISTS hourly_zone_loads (
+recorded_at TEXT NOT NULL,
+zone_id TEXT NOT NULL,
+zone_name TEXT,
+ref_station TEXT,
+out_temp_c REAL,
+out_rh REAL,
+solar_w_m2 REAL,
+sensible_kw REAL,
+latent_kw REAL,
+total_kw REAL,
+PRIMARY KEY (recorded_at, zone_id)
+)
+""")
+conn.commit()
+
+def main() -> None:
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+WEB_DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+now_hkt = datetime.now(HKT)
+hour_slot = now_hkt.strftime("%Y-%m-%d %H:00:00")
+
+resp = requests.get(HKO_URL, params={"dataType": "rhrread", "lang": "tc"}, timeout=15)
+resp.raise_for_status()
+payload = resp.json()
+
+temp_list = payload.get("temperature", {}).get("data", [])
+rh_list = payload.get("humidity", {}).get("data", [])
+rh_pct = float(rh_list[0]["value"]) if rh_list else 75.0
+
+conn = sqlite3.connect(DB_PATH)
+init_db(conn)
+
+station_temps = {}
+for item in temp_list:
+place = item.get("place")
+val = item.get("value")
+if place and val is not None:
+t_val = float(val)
+station_temps[place] = t_val
+conn.execute(
+"INSERT OR REPLACE INTO regional_weather VALUES (?, ?, ?, ?)",
+(hour_slot, place, t_val, rh_pct),
+)
+
+ref_station = next((s for s in TARGET_STATIONS if s in station_temps), next(iter(station_temps)))
+ref_temp = station_temps[ref_station]
+solar = estimate_solar_w_m2(now_hkt.hour)
+
+for z in ZONES:
+load = calc_zone_load(z, ref_temp, rh_pct / 100.0, solar)
+conn.execute(
+"INSERT OR REPLACE INTO hourly_zone_loads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+(
+hour_slot, z.zone_id, z.name, ref_station,
+ref_temp, rh_pct / 100.0, solar,
+load["sensible_kw"], load["latent_kw"], load["total_kw"],
+),
+)
+conn.commit()
+
+# 匯出最近 48 小時數據供 GitHub Pages 前端網頁直接讀取
+recent_rows = conn.execute("""
+SELECT recorded_at, zone_id, zone_name, out_temp_c, out_rh, sensible_kw, latent_kw, total_kw
+FROM hourly_zone_loads
+ORDER BY recorded_at DESC
+LIMIT 144
+""").fetchall()
+
+web_payload = {
+"updated_at": now_hkt.strftime("%Y-%m-%d %H:%M HKT"),
+"ref_station": ref_station,
+"ref_temp_c": ref_temp,
+"rh_pct": rh_pct,
+"regional_stations": [
+{"station": k, "temp_c": v} for k, v in sorted(station_temps.items())
+ ],
+"recent_loads": [
+{
+"recorded_at": r[0], "zone_id": r[1], "zone_name": r[2],
+"out_temp_c": r[3], "out_rh": r[4],
+"sensible_kw": r[5], "latent_kw": r[6], "total_kw": r[7],
+}
+for r in reversed(recent_rows)
+],
+}
+WEB_DATA_PATH.write_text(json.dumps(web_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+conn.close()
+print(f"Updated {hour_slot} | Ref: {ref_station} {ref_temp}°C, RH {rh_pct}%")
+
+if name == "main":
+main()

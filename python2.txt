@@ -1,0 +1,209 @@
+import io
+import os
+import smtplib
+import sqlite3
+from datetime import datetime, timezone, timedelta
+from email.message import EmailMessage
+from pathlib import Path
+
+import openpyxl
+from openpyxl.chart import LineChart, Reference
+from openpyxl.styles import Font, PatternFill, Alignment
+import pandas as pd
+import requests
+
+HKT = timezone(timedelta(hours=8))
+DB_PATH = Path("data/weather_cooling.db")
+
+def fetch_hko_10yr_daily_avg(target_year: int, target_month: int) -> pd.DataFrame:
+"""
+從香港天文台氣候資訊服務 (CIS) 抓取過去 10 年同月每日平均氣溫及相對濕度，
+按「日 (1~31)」計算 10 年每日均值。
+"""
+years = range(target_year - 10, target_year)
+temp_frames = []
+rh_frames = []
+
+for y in years:
+# HKO CIS 每日平均氣溫與平均相對濕度 CSV 端點 (站點: HKO 天文台總部)
+t_url = f"https://data.weather.gov.hk/weatherAPI/cis/csvfile/HKO/{y}/daily_HKO_TEMP_{y}.csv"
+rh_url = f"https://data.weather.gov.hk/weatherAPI/cis/csvfile/HKO/{y}/daily_HKO_RH_{y}.csv"
+try:
+rt = requests.get(t_url, timeout=15)
+if rt.status_code == 200:
+df_t = pd.read_csv(io.StringIO(rt.text), skiprows=2)
+df_t.columns = [c.strip() for c in df_t.columns]
+# 欄位通常為 年/Year, 月/Month, 日/Day, 數值/Value
+df_t = df_t.iloc[:, :4]
+df_t.columns = ["Year", "Month", "Day", "Temp"]
+df_t = df_t[pd.to_numeric(df_t["Month"], errors="coerce") == target_month]
+df_t["Temp"] = pd.to_numeric(df_t["Temp"], errors="coerce")
+temp_frames.append(df_t[["Day", "Temp"]])
+
+rrh = requests.get(rh_url, timeout=15)
+if rrh.status_code == 200:
+df_rh = pd.read_csv(io.StringIO(rrh.text), skiprows=2)
+df_rh = df_rh.iloc[:, :4]
+df_rh.columns = ["Year", "Month", "Day", "RH"]
+df_rh = df_rh[pd.to_numeric(df_rh["Month"], errors="coerce") == target_month]
+df_rh["RH"] = pd.to_numeric(df_rh["RH"], errors="coerce")
+rh_frames.append(df_rh[["Day", "RH"]])
+except Exception:
+continue
+
+if not temp_frames:
+return pd.DataFrame(columns=["Day", "Temp_10yr_Avg", "RH_10yr_Avg"])
+
+t_all = pd.concat(temp_frames, ignore_index=True)
+t_all["Day"] = pd.to_numeric(t_all["Day"], errors="coerce")
+t_avg = t_all.groupby("Day", as_index=False)["Temp"].mean().rename(columns={"Temp": "Temp_10yr_Avg"})
+
+if rh_frames:
+rh_all = pd.concat(rh_frames, ignore_index=True)
+rh_all["Day"] = pd.to_numeric(rh_all["Day"], errors="coerce")
+rh_avg = rh_all.groupby("Day", as_index=False)["RH"].mean().rename(columns={"RH": "RH_10yr_Avg"})
+merged = pd.merge(t_avg, rh_avg, on="Day", how="outer")
+else:
+merged = t_avg
+merged["RH_10yr_Avg"] = None
+
+return merged.round(2)
+
+def build_monthly_excel(target_year: int, target_month: int, out_path: Path) -> None:
+ym_prefix = f"{target_year:04d}-{target_month:02d}"
+conn = sqlite3.connect(DB_PATH)
+
+# 1. 讀取當月每小時分區冷量與天氣紀錄
+df_loads = pd.read_sql_query(
+"SELECT * FROM hourly_zone_loads WHERE recorded_at LIKE ?",
+conn,
+params=(f"{ym_prefix}%",),
+)
+df_reg = pd.read_sql_query(
+"SELECT * FROM regional_weather WHERE recorded_at LIKE ?",
+conn,
+params=(f"{ym_prefix}%",),
+)
+conn.close()
+
+# 2. 計算當月每日平均天氣與冷量峰值/平均
+if not df_loads.empty:
+df_loads["Day"] = pd.to_datetime(df_loads["recorded_at"]).dt.day
+daily_weather = (
+df_loads.groupby("Day", as_index=False)
+.agg(
+ThisMonth_AvgTemp=("out_temp_c", "mean"),
+ThisMonth_MaxTemp=("out_temp_c", "max"),
+ThisMonth_AvgRH=("out_rh", lambda s: s.mean() * 100.0),
+)
+.round(2)
+)
+else:
+daily_weather = pd.DataFrame(columns=["Day", "ThisMonth_AvgTemp", "ThisMonth_MaxTemp", "ThisMonth_AvgRH"])
+
+# 3. 合併過去 10 年同月每日平均
+df_10yr = fetch_hko_10yr_daily_avg(target_year, target_month)
+df_compare = pd.merge(df_10yr, daily_weather, on="Day", how="outer").sort_values("Day")
+df_compare["Temp_Diff_vs_10yr"] = (df_compare["ThisMonth_AvgTemp"] - df_compare["Temp_10yr_Avg"]).round(2)
+df_compare["RH_Diff_vs_10yr"] = (df_compare["ThisMonth_AvgRH"] - df_compare["RH_10yr_Avg"]).round(2)
+
+# 4. 建立 Excel 工作簿
+wb = openpyxl.Workbook()
+ws_cmp = wb.active
+ws_cmp.title = "10Yr_Daily_Comparison"
+
+headers = [
+"Day of Month",
+"This Month Avg Temp (°C)",
+"10-Yr Same-Month Daily Avg Temp (°C)",
+"Temp Diff (°C)",
+"This Month Max Temp (°C)",
+"This Month Avg RH (%)",
+"10-Yr Same-Month Daily Avg RH (%)",
+"RH Diff (%)",
+ ]
+ws_cmp.append(headers)
+
+header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+for cell in ws_cmp[1]:
+cell.font = Font(bold=True, color="FFFFFF")
+cell.fill = header_fill
+cell.alignment = Alignment(horizontal="center")
+
+for _, row in df_compare.iterrows():
+ws_cmp.append([
+int(row["Day"]) if pd.notna(row["Day"]) else None,
+row.get("ThisMonth_AvgTemp"),
+row.get("Temp_10yr_Avg"),
+row.get("Temp_Diff_vs_10yr"),
+row.get("ThisMonth_MaxTemp"),
+row.get("ThisMonth_AvgRH"),
+row.get("RH_10yr_Avg"),
+row.get("RH_Diff_vs_10yr"),
+])
+
+# 加入氣溫對比折線圖
+if len(df_compare) > 0:
+chart = LineChart()
+chart.title = f"{ym_prefix} Daily Avg Temp vs 10-Year Historical Average"
+chart.y_axis.title = "Temperature (°C)"
+chart.x_axis.title = "Day of Month"
+data_ref = Reference(ws_cmp, min_col=2, max_col=3, min_row=1, max_row=len(df_compare) + 1)
+cats_ref = Reference(ws_cmp, min_col=1, min_row=2, max_row=len(df_compare) + 1)
+chart.add_data(data_ref, titles_from_data=True)
+chart.set_categories(cats_ref)
+ws_cmp.add_chart(chart, "J2")
+
+# Sheet 2: 各分區逐時冷量明細
+ws_zone = wb.create_sheet("Zone_Hourly_Cooling")
+if not df_loads.empty:
+ws_zone.append(list(df_loads.columns))
+for r in df_loads.itertuples(index=False):
+ws_zone.append(list(r))
+
+# Sheet 3: 香港各區氣象站逐時紀錄
+ws_reg = wb.create_sheet("HK_Regional_Weather")
+if not df_reg.empty:
+ws_reg.append(list(df_reg.columns))
+for r in df_reg.itertuples(index=False):
+ws_reg.append(list(r))
+
+wb.save(out_path)
+
+def send_email_with_attachment(attachment_path: Path, subject: str, body: str) -> None:
+smtp_user = os.environ["SMTP_USER"] # 你的 Gmail 地址
+smtp_pass = os.environ["SMTP_APP_PASSWORD"] # Google 帳戶產生的 16 位應用程式密碼
+mail_to = os.environ["MAIL_TO"] # 收件人 Email
+
+msg = EmailMessage()
+msg["Subject"] = subject
+msg["From"] = smtp_user
+msg["To"] = mail_to
+msg.set_content(body)
+
+with open(attachment_path, "rb") as f:
+msg.add_attachment(
+f.read(),
+maintype="application",
+subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+filename=attachment_path.name,
+)
+
+with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+smtp.login(smtp_user, smtp_pass)
+smtp.send_message(msg)
+
+if name == "main":
+now_hkt = datetime.now(HKT)
+# 預設在每月 1 號統計「上一個月」
+first_of_this_month = now_hkt.replace(day=1)
+last_month_end = first_of_this_month - timedelta(days=1)
+y, m = last_month_end.year, last_month_end.month
+
+report_file = Path(f"HKO_Cooling_Report_{y:04d}_{m:02d}.xlsx")
+build_monthly_excel(y, m, report_file)
+send_email_with_attachment(
+report_file,
+subject=f"香港各區天氣及建築物分區冷量月報 ({y:04d}-{m:02d} vs 過去十年平均)",
+body=f"附件為 {y:04d} 年 {m:02d} 月逐時天氣與各室內分區冷量統計，以及與香港天文台過去十年同月每日平均數據的對比表。",
+)

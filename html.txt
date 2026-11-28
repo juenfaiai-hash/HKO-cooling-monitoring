@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>香港各區天氣與建築物分區冷量監測</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; background: #f5f7fa; color: #1f2937; }
+.card { background: #fff; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.station-box { background: #f0f4f8; padding: 10px; border-radius: 8px; text-align: center; }
+.temp { font-size: 1.3em; font-weight: bold; color: #0f4c81; }
+</style>
+</head>
+<body>
+<h2>香港各區實時天氣與建築物分區冷量儀表板</h2>
+<p id="meta">載入中...</p>
+
+<div class="card">
+<h3>各分區逐時總冷量趨勢 (kW)</h3>
+<canvas id="loadChart" height="100"></canvas>
+</div>
+
+<div class="card">
+<h3>香港各自動氣象站最新氣溫</h3>
+<div id="stations" class="grid"></div>
+</div>
+
+<script>
+async function loadDashboard() {
+const res = await fetch('./data.json?t=' + Date.now());
+const data = await res.json();
+document.getElementById('meta').textContent =
+最後更新：${data.updated_at} ｜ 基準測站：${data.ref_station} (${data.ref_temp_c}°C, 相對濕度 ${data.rh_pct}%);
+
+const stationsDiv = document.getElementById('stations');
+data.regional_stations.forEach(s => {
+const div = document.createElement('div');
+div.className = 'station-box';
+div.innerHTML = <div&gt;${s.station}</div><div class="temp">${s.temp_c}°C&lt;/div>;
+stationsDiv.appendChild(div);
+});
+
+const timestamps = [...new Set(data.recent_loads.map(r => r.recorded_at))];
+const zones = [...new Set(data.recent_loads.map(r => r.zone_name))];
+const colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728'];
+
+const datasets = zones.map((zName, idx) => ({
+label: zName,
+data: timestamps.map(ts => {
+const item = data.recent_loads.find(r => r.recorded_at === ts && r.zone_name === zName);
+return item ? item.total_kw : null;
+}),
+borderColor: colors[idx % colors.length],
+tension: 0.25,
+fill: false
+}));
+
+new Chart(document.getElementById('loadChart'), {
+type: 'line',
+data: { labels: timestamps.map(t => t.slice(5, 16)), datasets }
+});
+}
+loadDashboard();
+</script>
+</body>
+</html>
